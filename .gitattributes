@@ -1,0 +1,2 @@
+# Git archive can identify a commit even on a host without a .git directory.
+knowco2/version.py export-subst

@@ -469,7 +469,8 @@ def refresh_apinfo_screen():
 
     _set_text(W.ap_hw_label, "HW:  " + (hw_short or "N/A"))
     _set_text(W.ap_scd_label, state.sensor_model_str + ": " + (scd_short or "N/A"))
-    _set_text(W.ap_fw_label, "FW:" + version.FIRMWARE_VERSION + "  CP:" + version.CP_VERSION)
+    _set_text(W.ap_fw_label, "FW: " + (version.FIRMWARE_COMMIT[:12] or "unversioned"))
+    _set_text(W.ap_cp_label, "CP: " + version.CP_VERSION[:14])
 
     # Keep QR codes in sync with the current mode / address — deferred to
     # the main loop (RC-50) so this refresh stays cheap; the payload cache
@@ -577,6 +578,7 @@ def update_visibility():
     W.ap_hw_label.hidden = not ap_visible
     W.ap_scd_label.hidden = not ap_visible
     W.ap_fw_label.hidden = not ap_visible
+    W.ap_cp_label.hidden = not ap_visible
 
     for _obj in (state.qr_tilegrid_wifi, state.qr_tilegrid_url, state.qr_caption1, state.qr_caption2, state.qr_page_indicator):
         if _obj is not None:
@@ -595,6 +597,7 @@ def update_visibility():
         W.ap_hw_label.hidden = True
         W.ap_scd_label.hidden = True
         W.ap_fw_label.hidden = True
+        W.ap_cp_label.hidden = True
         for _obj in (state.qr_tilegrid_wifi, state.qr_tilegrid_url, state.qr_caption1, state.qr_caption2, state.qr_page_indicator):
             if _obj is not None:
                 _obj.hidden = True

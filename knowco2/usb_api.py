@@ -220,6 +220,7 @@ def _identity_payload():
         "hwid": state.hwid_hex,
         "board_id": state.board_id_str,
         "firmware_version": version.FIRMWARE_VERSION,
+        "firmware_commit": version.FIRMWARE_COMMIT or None,
         "circuitpython_version": version.CP_VERSION,
         "sensor_model": state.sensor_model_str,
         "sensor_serial": state.scd_serial_str,

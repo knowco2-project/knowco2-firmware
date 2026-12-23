@@ -1,5 +1,7 @@
 # Security test branch — TEST ONLY, not a production release
 
+> **For the current USB build, use the [flasher checklist](docs/testing/usb-bench.md). The separate fixture exceeds its peak storage budget.**
+>
 > **Integration override:** this is the historical #22 runbook, not an approved device procedure for the combined tree. The old bundle is incompatible with the changed dependency set. Full staging is now mandatory; low-space per-file fallback has been removed. Read [1.0.0 readiness](docs/releases/1.0.0-readiness.md) and keep this build off customer devices.
 
 These artifacts deliberately use a **publicly known test signing key**. Anyone

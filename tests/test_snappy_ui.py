@@ -85,7 +85,7 @@ class _W:
     main_group = Group()
     GRAPH_WIDTH = 240; GRAPH_HEIGHT = 100
 for name in ("ap_ssid_label","ap_pass_label","ap_ip_label","ap_batt_label",
-             "ap_hw_label","ap_scd_label","ap_fw_label"):
+             "ap_hw_label","ap_scd_label","ap_fw_label", "ap_cp_label"):
     setattr(_W, name, Label(None))
 screens.W = _W
 

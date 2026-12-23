@@ -16,9 +16,16 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
+
+if __package__:
+    from . import firmware_dependencies as deps
+else:
+    import firmware_dependencies as deps
 
 EXCLUDED_DIRS = {"__pycache__", ".git"}
 EXCLUDED_SUFFIXES = {".pyc", ".pyo"}
@@ -33,10 +40,14 @@ def validate_ota_trust(source_root: Path, allow_test_trust: bool = False) -> Non
     path = source_root / "knowco2" / "ota_trust.py"
     if not path.is_file():
         raise ValueError("OTA trust configuration is missing")
+    validate_trust_source(path.read_bytes(), allow_test_trust)
+
+
+def validate_trust_source(source: bytes, allow_test_trust=False, require_unprovisioned=False):
     fields = {"PUBLIC_KEY_N_HEX", "KEY_ID", "TEST_ONLY", "MIN_SEQUENCE",
               "BUILD_ID", "LIBRARY_SET_ID", "MPY_ABI"}
     values = {}
-    for node in ast.parse(path.read_text(encoding="utf-8")).body:
+    for node in ast.parse(source).body:
         if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
             continue  # Module docstring; never execute the configuration.
         if not (isinstance(node, ast.Assign) and len(node.targets) == 1
@@ -59,11 +70,17 @@ def validate_ota_trust(source_root: Path, allow_test_trust: bool = False) -> Non
     unprovisioned = (not key and key_id == "unprovisioned" and not values["TEST_ONLY"]
                      and values["MIN_SEQUENCE"] == 0
                      and values["BUILD_ID"] == values["LIBRARY_SET_ID"] == values["MPY_ABI"] == "")
+    if require_unprovisioned and not unprovisioned:
+        raise ValueError("USB bench builds must have no OTA trust provisioned")
+    lock = deps.load_lock(deps.DEFAULT_LOCK_PATH)
+    deps.validate_lock(lock)
+    header = lock["mpy_cross"]["expected_mpy_header"]
+    abi = chr(header[0]) + ".".join(str(n) for n in header[1:])
     if not unprovisioned and (
             not isinstance(values["BUILD_ID"], str) or len(values["BUILD_ID"]) != 40
             or any(c not in "0123456789abcdef" for c in values["BUILD_ID"])
-            or values["LIBRARY_SET_ID"] != "cp10.2.1-bundle20260520-3a88e2948952"
-            or values["MPY_ABI"] != "C6.0.31"):
+            or values["LIBRARY_SET_ID"] != lock["library_bundle"]["library_set_id"]
+            or values["MPY_ABI"] != abi):
         raise ValueError("Invalid OTA base/dependency/ABI binding")
     fixture = bool(key) and hashlib.sha256(bytes.fromhex(key)).hexdigest() == PUBLIC_TEST_MODULUS_SHA256
     if fixture and not values["TEST_ONLY"]:
@@ -103,13 +120,41 @@ def compile_module(mpy_cross: Path, src: Path, dst: Path, device_name: str) -> N
     )
 
 
-def compile_python_tree(src_root: Path, dst_root: Path, mpy_cross: Path) -> None:
+def clean_revision(root: Path) -> str:
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+
+    if not (root / ".git").exists() or git("status", "--porcelain", "--untracked-files=all"):
+        raise ValueError("Use a clean Git checkout so the device identifies the exact source")
+    revision = git("rev-parse", "--verify", "HEAD")
+    if not re.fullmatch("[0-9a-f]{40}", revision):
+        raise ValueError("Expected a full Git commit SHA")
+    return revision
+
+
+def stamp_commit(path: Path, revision: str) -> None:
+    """Stamp a staging copy only. The checked-out source stays unchanged."""
+    source = path.read_text(encoding="utf-8")
+    if source.count('$Format:%H$') != 1:
+        raise ValueError("Expected one firmware commit placeholder")
+    path.write_text(source.replace('$Format:%H$', revision), encoding="utf-8")
+
+
+def compile_python_tree(src_root: Path, dst_root: Path, mpy_cross: Path, revision=None) -> None:
     for src in sorted(src_root.rglob("*.py")):
         rel = src.relative_to(src_root)
         if should_skip(rel):
             continue
         dst = dst_root / rel.with_suffix(".mpy")
-        compile_module(mpy_cross, src, dst, "/" + (Path(src_root.name) / rel).as_posix())
+        device_name = "/" + (Path(src_root.name) / rel).as_posix()
+        if revision and rel == Path("version.py"):
+            with tempfile.TemporaryDirectory() as work:
+                staged = Path(work) / "version.py"
+                shutil.copyfile(src, staged)
+                stamp_commit(staged, revision)
+                compile_module(mpy_cross, staged, dst, device_name)
+        else:
+            compile_module(mpy_cross, src, dst, device_name)
 
 
 def copy_entrypoints(source_root: Path, output_root: Path) -> None:
@@ -165,6 +210,9 @@ def main() -> int:
         raise FileNotFoundError(f"library root not found: {library_root}")
 
     validate_ota_trust(source_root, args.allow_test_trust)
+    # A standalone staged source (e.g. security-test) carries its own revision.
+    # Never stamp a different checkout just because it contains the builder.
+    revision = clean_revision(source_root) if (source_root / ".git").exists() else None
 
     output_root.mkdir(parents=True, exist_ok=True)
 
@@ -175,7 +223,7 @@ def main() -> int:
     if not knowco2_src.is_dir():
         raise FileNotFoundError(f"firmware package missing: {knowco2_src}")
     copy_non_python_tree(knowco2_src, knowco2_dst)
-    compile_python_tree(knowco2_src, knowco2_dst, mpy_cross)
+    compile_python_tree(knowco2_src, knowco2_dst, mpy_cross, revision)
 
     assets_src = source_root / "assets"
     if assets_src.is_dir():

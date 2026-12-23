@@ -99,7 +99,7 @@ class UiLayoutTests(unittest.TestCase):
             "batt_warn_label", "graph", "y_min_label", "y_max_label", "x_left_label",
             "x_right_label", "x_mid_label", "low_label", "med_label", "high_label",
             "graph_value_label", "ap_ssid_label", "ap_pass_label", "ap_ip_label",
-            "ap_batt_label", "ap_hw_label", "ap_scd_label", "ap_fw_label",
+            "ap_batt_label", "ap_hw_label", "ap_scd_label", "ap_fw_label", "ap_cp_label",
         ):
             setattr(self.widgets, name, Label())
         self.widgets._REG_LABELS = [Label(), Label()]
@@ -146,6 +146,44 @@ class UiLayoutTests(unittest.TestCase):
             self.assert_inside(env, top=16)
             for other in (reading, battery, sensor):
                 self.assertFalse(overlaps(env.rect, other.rect), (env.rect, other.rect))
+
+    def test_info_revision_and_runtime_fit_left_of_qr(self):
+        self.config.WIFI_MODE_AP, self.config.WIFI_MODE_STA = 0, 1
+        self.state.screen = self.config.SCREEN_APINFO
+        self.state.settings = {"ap_password": "12345678"}
+        self.state.ip_str_cached, self.state.cached_vbat = None, None
+        self.state.hwid_hex = self.state.scd_serial_str = "0123456789AB"
+        self.state.sensor_model_str, self.state.mdns_hostname = "SCD41", "knowco2-89ab"
+        self.env.update(adafruit_miniqr=None, ids=SimpleNamespace(friendly_mdns_label=str))
+        # Use anchors from the actual widget declarations.
+        tree = ast.parse(SOURCE.with_name("widgets.py").read_text())
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Attribute):
+                target = node.targets[0]
+                name = getattr(target.value, "id", "")
+                if name.startswith("ap_") and target.attr in ("anchor_point", "anchored_position"):
+                    setattr(getattr(self.widgets, name), target.attr, ast.literal_eval(node.value))
+        for mode, cp, sha in ((0, "10.2.1", ""), (0, "11.0.0-beta.0", "a5b7" * 10),
+                              (1, "10.3.2", "bc4d" * 10)):
+            self.state.wifi_mode = mode
+            self.env["version"] = SimpleNamespace(FIRMWARE_COMMIT=sha, CP_VERSION=cp)
+            self.env["refresh_apinfo_screen"]()
+            self.env["update_visibility"]()
+            fw, runtime = self.widgets.ap_fw_label, self.widgets.ap_cp_label
+            self.assertEqual(fw.text, "FW: " + (sha[:12] or "unversioned"))
+            self.assertEqual(runtime.text, "CP: " + cp)
+            labels = [getattr(self.widgets, "ap_" + k + "_label")
+                      for k in ("ssid", "pass", "ip", "batt", "hw", "scd", "fw", "cp")]
+            for item in labels:
+                self.assertFalse(item.hidden)
+                self.assert_inside(item)
+                self.assertLessEqual(item.rect[2], 120, item.text)
+            for a, b in zip(labels, labels[1:]):
+                self.assertFalse(overlaps(a.rect, b.rect), (a.text, b.text))
+        for screen in (self.config.SCREEN_MAIN, self.config.SCREEN_REGULATORY):
+            self.state.screen = screen
+            self.env["update_visibility"]()
+            self.assertTrue(fw.hidden and runtime.hidden)
 
     def test_photo_14703_full_line_fits(self):
         self.refresh(14703, 0)

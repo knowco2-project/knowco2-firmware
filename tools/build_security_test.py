@@ -84,20 +84,25 @@ def main():
     compiler = args.mpy_cross.resolve()
     version = subprocess.check_output([str(compiler), "--version"], text=True)
     sys.path.insert(0, str(ROOT))
+    from tools.build_device_image import stamp_commit
     from tools.sign_ota import locked_profile
     lock, library_set_id, mpy_abi = locked_profile()
     runtime_version = lock["circuitpython"]["version"]
     if "CircuitPython " + runtime_version + " " not in version:
         raise ValueError("Compiler does not match the locked OTA runtime")
     run(sys.executable, "tools/firmware_dependencies.py", "verify")
-    out = args.output_dir.resolve()
-    out.mkdir(parents=True, exist_ok=True)
+    destination = args.output_dir.resolve()
     short = args.commit[:12]
     name = "knowco2-security-test-" + short
     with tempfile.TemporaryDirectory(prefix="knowco2-test-build-") as temp:
         root = Path(temp)
+        # Keep the public-key bootstrap and all companion ZIPs private to the
+        # build until storage and verifier gates have both passed.
+        out = root / "artifacts"
+        out.mkdir()
         source = root / "source"
         copy_source(source)
+        stamp_commit(source / "knowco2/version.py", args.commit)
         run(sys.executable, "tools/sign_ota.py", "--write-test-trust",
             source / "knowco2/ota_trust.py", "--baseline", "1", "--build-id", args.commit, "--test-key")
         trust_values = {}
@@ -140,7 +145,10 @@ def main():
         staged_allocation = allocation(image)
         required = full_allocation + upload_allocation + staged_allocation + RESERVE + 32768
         if required > CAPACITY:
-            raise ValueError("Scoped OTA plus staging exceeds conservative device flash budget")
+            raise ValueError(
+                f"Scoped OTA plus staging needs {required} bytes including reserve, "
+                f"exceeding {CAPACITY} by {required - CAPACITY}. No test ZIP exported."
+            )
         # A separately signed lower version proves antirollback (never install first).
         rollback = out / (name + "-negative-rollback-sequence-1.zip")
         run(sys.executable, "tools/sign_ota.py", "--source-root", image,
@@ -200,6 +208,7 @@ def main():
                            for p in sorted(out.glob(name + "-*.zip"))}
         (out / (name + "-build.json")).write_text(json.dumps(report, indent=2) + "\n")
         shutil.copy2(ROOT / "SECURITY_TESTING.md", out / "SECURITY_TESTING.md")
+        shutil.copytree(out, destination, dirs_exist_ok=True)
         print(json.dumps(report, indent=2))
 
 

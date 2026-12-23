@@ -1,9 +1,8 @@
 # KnowCO2 Firmware — CircuitPython
 
-> **1.0.0 integration / development only.** See [release blockers and test boundaries](docs/releases/1.0.0-readiness.md). No customer release or device update is approved; legacy unsigned publication is disabled on this branch.
-> **Optional experiment — CircuitPython 11.0.0-beta.0, bench devices only.**
-> [Reverse TFT test kit, display comparison and rollback instructions](bench/circuitpython11/README.md).
-> The release installation instructions below describe the production baseline.
+> **USB bench build for a spare SCD41 unit.** Follow the [flasher instructions and hardware checklist](docs/testing/usb-bench.md). Generate the source ZIP with `python3 tools/build_flasher_source.py`. Tap **C** to check the firmware commit on Info.
+>
+> [Release gates](docs/releases/1.0.0-readiness.md) remain closed. [CircuitPython 11 testing](bench/circuitpython11/README.md) is a separate experiment.
 
 KnowCO2-authored firmware is licensed under [MIT](LICENSE). Bundled dependencies remain under their respective upstream licenses; see [LICENSING.md](LICENSING.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
@@ -19,9 +18,8 @@ The KnowCO2 firmware runs on [CircuitPython](https://circuitpython.org) on the *
 SCD43 is under evaluation: command-level compatibility tests and explicit model
 identification are included, but physical compatibility is not yet verified.
 See the [two-unit SCD43 validation procedure](docs/scd43-validation.md).
-The candidate pins upstream Adafruit SCD4X 1.4.13 for complete installs;
-[driver strategy and upgrade compatibility](docs/scd4x-driver-strategy.md)
-explain why no separate SCD43 driver is needed.
+The repository image pins upstream Adafruit SCD4X 1.4.13. The Mac flasher selects its own source bundle. The
+[driver strategy](docs/scd4x-driver-strategy.md) explains why no separate SCD43 driver is needed.
 
 ---
 

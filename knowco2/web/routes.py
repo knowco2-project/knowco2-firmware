@@ -587,6 +587,7 @@ def handle_status_route(conn):
 
         "board_id": state.board_id_str,
         "firmware_version": version.FIRMWARE_VERSION,
+        "firmware_commit": version.FIRMWARE_COMMIT or None,
         "cp_version": version.CP_VERSION,
 
         "battery_v": vbat,

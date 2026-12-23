@@ -17,9 +17,19 @@ class SecurityBuildTests(unittest.TestCase):
     def trust_source(self, root, key="", test_only=False, key_id="unprovisioned"):
         path = root / "knowco2/ota_trust.py"
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("PUBLIC_KEY_N_HEX = %r\nKEY_ID = %r\nTEST_ONLY = %r\nMIN_SEQUENCE = 0\nBUILD_ID = \"0000000000000000000000000000000000000000\"\nLIBRARY_SET_ID = \"cp10.2.1-bundle20260520-3a88e2948952\"\nMPY_ABI = \"C6.0.31\"\n" %
-                        (key, key_id, test_only))
+        path.write_text("PUBLIC_KEY_N_HEX = %r\nKEY_ID = %r\nTEST_ONLY = %r\nMIN_SEQUENCE = 0\nBUILD_ID = \"0000000000000000000000000000000000000000\"\nLIBRARY_SET_ID = \"%s\"\nMPY_ABI = \"C6.0.31\"\n" %
+                        (key, key_id, test_only, sign_ota.LIBRARY_SET_ID))
         return path
+
+    def test_image_validator_uses_current_library_binding(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / "knowco2/ota_trust.py"
+            sign_ota.write_test_trust(path, 1)
+            image.validate_ota_trust(root, allow_test_trust=True)
+            path.write_text(path.read_text().replace(sign_ota.LIBRARY_SET_ID, "stale-bundle"))
+            with self.assertRaisesRegex(ValueError, "binding"):
+                image.validate_ota_trust(root, allow_test_trust=True)
 
     def test_default_source_trust_is_not_a_test_key(self):
         image.validate_ota_trust(ROOT)
