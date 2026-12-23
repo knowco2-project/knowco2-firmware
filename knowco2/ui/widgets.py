@@ -342,28 +342,34 @@ main_group.append(ap_pass_label)
 
 ap_ip_label = label.Label(terminalio.FONT, text="", color=0xFFFFFF, scale=1)
 ap_ip_label.anchor_point = (0.0, 0.0)
-ap_ip_label.anchored_position = (6, 58)
+ap_ip_label.anchored_position = (6, 49)
 main_group.append(ap_ip_label)
 
 ap_batt_label = label.Label(terminalio.FONT, text="", color=0xAAAAAA, scale=1)
 ap_batt_label.anchor_point = (0.0, 0.0)
-ap_batt_label.anchored_position = (6, 74)
+ap_batt_label.anchored_position = (6, 63)
 main_group.append(ap_batt_label)
 
 ap_hw_label = label.Label(terminalio.FONT, text="", color=0x888888, scale=1)
 ap_hw_label.anchor_point = (0.0, 0.0)
-ap_hw_label.anchored_position = (6, 88)
+ap_hw_label.anchored_position = (6, 77)
 main_group.append(ap_hw_label)
 
 ap_scd_label = label.Label(terminalio.FONT, text="", color=0x888888, scale=1)
 ap_scd_label.anchor_point = (0.0, 0.0)
-ap_scd_label.anchored_position = (6, 102)
+ap_scd_label.anchored_position = (6, 91)
 main_group.append(ap_scd_label)
 
-ap_fw_label = label.Label(terminalio.FONT, text="", color=0x666666, scale=1)
+ap_fw_label = label.Label(terminalio.FONT, text="", color=0xAAAAAA, scale=1)
 ap_fw_label.anchor_point = (0.0, 0.0)
-ap_fw_label.anchored_position = (6, 116)
+ap_fw_label.anchored_position = (6, 105)
 main_group.append(ap_fw_label)
+
+# Leave the right half for the QR code, including on prerelease runtimes.
+ap_cp_label = label.Label(terminalio.FONT, text="", color=0x888888, scale=1)
+ap_cp_label.anchor_point = (0.0, 0.0)
+ap_cp_label.anchored_position = (6, 119)
+main_group.append(ap_cp_label)
 
 # --- Regulatory / FCC e-label screen (SCREEN_REGULATORY) ---
 # Shown when user holds B for 2s while on the info screen (SCREEN_APINFO).

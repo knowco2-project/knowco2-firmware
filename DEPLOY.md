@@ -16,7 +16,8 @@ KNOWCO2/                   (visible service volume; hidden during normal operati
 ├── knowco2/               # the firmware package (this project)
 │   ├── __init__.py
 │   ├── version.py  config.py  helpers.py  state.py  runtime.py
-│   ├── crypto.py  settings.py  battery.py  ids.py
+│   ├── access.py  crypto.py  settings.py  battery.py  ids.py
+│   ├── ota_security.py  ota_trust.py
 │   ├── sensors/  (base, scd4x, scd30, __init__)
 │   ├── net/      (wifi, ntp, __init__)
 │   ├── telemetry/(cloud, mqtt, __init__)
@@ -50,24 +51,18 @@ Use the CircuitPython library bundle that matches your CircuitPython version
 one degrades gracefully (e.g. no `adafruit_scd30` just means SCD30 support is
 off) rather than crashing — but for normal operation you want the set above.
 
-## OTA updates map straight onto this layout
+## USB installation and OTA boundaries
 
-The `/update` page accepts either a single `code.py` or a full `.zip`. The ZIP
-installer now accepts these top-level paths and ignores everything else:
+Install this integration over USB on a spare device. Back up settings and
+identity first. A manufacturing flash can erase all device data. Normal
+builds trust no OTA key. Only a separately provisioned test image can accept
+a signed, matching ZIP on `/update`. Neither raw Python files, URL downloads
+nor unsigned ZIPs can be installed there.
 
-```
-code.py   boot.py   knowco2/   lib/   assets/
-```
-
-So to ship a full update including the package:
-
-```
-zip -r knowco2-update.zip code.py boot.py knowco2/ lib/ assets/
-```
-
-`code.py` is validated (must look like Python) and swapped in atomically last,
-after the other files are on disk; the previous one is kept as `/code.py.bak`.
-Settings are backed up before any write and restored on next boot if needed.
+Hold **A + B** for 3 seconds to display a six-digit code. Firmware uploads
+require this code and the configured settings password. In Wi-Fi client mode
+a configured password is mandatory. The separate **Erase & reset** action
+uses the code alone for password recovery and deletes all saved settings.
 
 ## boot.py
 

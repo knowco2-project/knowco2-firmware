@@ -109,6 +109,19 @@ class UsbApiTests(unittest.TestCase):
         self.assertEqual(result["hwid"], "AABBCCDDEEFF")
         self.assertEqual(result["sensor_model"], "SCD41")
 
+    def test_version_and_full_commit_are_distinct_on_both_identity_paths(self):
+        original = self.version.FIRMWARE_COMMIT
+        try:
+            for commit in ("", "a15f" * 10):
+                self.version.FIRMWARE_COMMIT = commit
+                hello = self.request("hello")["result"]
+                status = self.request("status.get")["result"]["identity"]
+                for identity in (hello, status):
+                    self.assertEqual(identity["firmware_version"], self.version.FIRMWARE_VERSION)
+                    self.assertEqual(identity["firmware_commit"], commit or None)
+        finally:
+            self.version.FIRMWARE_COMMIT = original
+
     def _assert_identity_ignores_legacy_pair_code(self, method, present):
         # The real state module has no pair_code. Exercise that case explicitly,
         # and also ensure a stale legacy value is never exposed over USB.

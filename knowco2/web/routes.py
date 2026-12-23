@@ -1,7 +1,7 @@
 # knowco2/web/routes.py
 # ----------------------------------------------------------------------
 # HTTP route handlers, the tiny raw-socket server loop, and the OTA update
-# flow (single .py file or full .zip package with STORED/DEFLATE support).
+# flow (bounded signed ZIP packages only).
 #
 # Routes: /data /status /export.csv /calibration /update  and  / (settings).
 #
@@ -16,7 +16,7 @@ import gc
 import json
 
 from .. import state, config, version, runtime
-from .. import crypto
+from .. import access
 from .. import settings as settings_mod
 from ..net import wifi as wifi_mod
 from ..helpers import log, as_int, clamp_int, rand_token
@@ -33,6 +33,7 @@ from .http_util import (
     send_all, build_response, make_json_response, make_html_response,
     parse_query, url_decode, read_request_head, read_request_body,
     stream_request_body_to_file, request_source_allowed, CAPTIVE_PATHS_204,
+    request_head_complete, _request_header as _header_value,
 )
 
 try:
@@ -54,19 +55,6 @@ def _send_json(conn, payload, status=200):
     header, body = make_json_response(payload, status=status, cors=False)
     send_all(conn, header)
     send_all(conn, body)
-
-
-def _header_value(request_raw, name):
-    """Return one request header without retaining or logging the body."""
-    wanted = name.lower().encode("ascii") + b":"
-    headers = request_raw.split(b"\r\n\r\n", 1)[0].replace(b"\r\n", b"\n")
-    for line in headers.split(b"\n")[1:]:
-        if line.lower().startswith(wanted):
-            try:
-                return line.split(b":", 1)[1].strip().decode("ascii", "ignore")
-            except Exception:
-                return ""
-    return ""
 
 
 def _request_content_length(request_raw):
@@ -152,31 +140,31 @@ def _save_or_restore(changes):
 
 
 # ── Auth helpers ─────────────────────────────────────────────────────
+# The policy lives in knowco2/access.py (hardware-free, unit-tested).
 def check_admin_password(provided):
-    """Constant-time check of `provided` against the configured admin
-    password. Returns False when no admin password is set."""
-    admin_pw = state.settings.get("admin_password", "") or ""
-    if not admin_pw:
-        return False
-    return crypto.constant_time_equals(provided or "", admin_pw)
+    """Constant-time, rate-limited check of `provided` against the
+    configured admin password. Returns False when no admin password is set."""
+    return access.check_admin_password(provided)
 
 
 def ota_unlock_active():
-    """True while the physical-presence OTA window (A+C hold) is open."""
-    try:
-        return bool(state.ota_unlock_until) and \
-            time.monotonic() < state.ota_unlock_until
-    except Exception:
-        return False
+    """True while the physical-presence window (A + B hold) is open."""
+    return access.unlock_active()
 
 
 def ota_authorized(params):
-    """OTA writes require the admin password (when set) OR a live
-    physical-presence unlock — NEVER neither. An empty admin password no
-    longer means open OTA."""
-    if check_admin_password(params.get("pw", "")):
-        return True
-    return ota_unlock_active()
+    """Firmware installs need proof of physical presence EVERY time: the
+    A + B window must be open and the request must quote the one-time code
+    shown on the device screen. A configured admin password is required in
+    addition, never instead — a password alone cannot install firmware."""
+    if not access.unlock_active():
+        return False
+    # Shared STA always requires a configured password. On the setup AP
+    # the device code alone suffices only if no password was configured.
+    if state.wifi_mode != config.WIFI_MODE_AP or access.admin_password_set():
+        if not check_admin_password(params.get("pw", "")):
+            return False
+    return access.unlock_code_ok(params.get("code", ""))
 
 
 # ----------------------------------------------------------------------
@@ -493,6 +481,48 @@ def handle_api_cloud_enabled_route(conn, method, payload):
     })
 
 
+def handle_api_factory_reset_route(conn, method, payload):
+    """Erase every stored setting and secret, then reboot into setup mode.
+
+    Authority is physical presence only: the A + B window plus the code on
+    the screen. The admin password is deliberately NOT required — this is the
+    recovery path for a forgotten password and for wiping a unit before it
+    changes hands. Cloud account ownership is not released here."""
+    if method != b"POST":
+        _api_error(conn, 405, "method_not_allowed", "Use POST")
+        return
+    if sorted(payload.keys()) != ["code", "confirm"] or payload.get("confirm") != "ERASE":
+        _api_error(conn, 422, "invalid_request", "Provide code and confirm=ERASE")
+        return
+    if not access.unlock_code_ok(payload.get("code")):
+        _api_error(
+            conn, 403, "physical_unlock_required",
+            "Hold A + B on the device and enter the 6-digit code it shows",
+        )
+        return
+    if not settings_mod.factory_reset():
+        _api_error(conn, 503, "storage_unavailable", "Settings could not be erased")
+        return
+    access.close_unlock_window()
+    _send_json(conn, {
+        "schema_version": API_SCHEMA_VERSION,
+        "ok": True,
+        "factory_reset": True,
+        "rebooting": True,
+    })
+    runtime.show_status("Factory reset")
+    try:
+        conn.close()  # let the client see the answer before the reboot
+    except Exception:
+        pass
+    time.sleep(1.5)
+    try:
+        if microcontroller is not None:
+            microcontroller.reset()
+    except Exception:
+        pass
+
+
 def handle_export_csv_route(conn):
     """Return the in-RAM CO2 history as a downloadable CSV file."""
     try:
@@ -557,6 +587,7 @@ def handle_status_route(conn):
 
         "board_id": state.board_id_str,
         "firmware_version": version.FIRMWARE_VERSION,
+        "firmware_commit": version.FIRMWARE_COMMIT or None,
         "cp_version": version.CP_VERSION,
 
         "battery_v": vbat,
@@ -596,7 +627,11 @@ def handle_status_route(conn):
     # Failure forensics (RC-48v3): what exactly failed, and what the heaps
     # looked like at that instant.
     if state.cloud_last_trace:
-        payload["cloud_last_trace"] = state.cloud_last_trace
+        # The traceback names internal paths and lines; /status is readable
+        # by anything on the network, so only show it while the device is
+        # physically unlocked (hold A + B, then reload /status).
+        if ota_unlock_active():
+            payload["cloud_last_trace"] = state.cloud_last_trace
         payload["idf_free_at_fail"] = state.idf_free_at_fail
         payload["idf_largest_at_fail"] = state.idf_largest_at_fail
         payload["mem_free_at_fail"] = state.mem_free_at_fail
@@ -808,36 +843,6 @@ def handle_calibration_route(conn, params, method=b"GET"):
 # ----------------------------------------------------------------------
 # ZIP package OTA helpers
 # ----------------------------------------------------------------------
-def _u16(b, o):
-    """Little-endian uint16 from bytes at offset o."""
-    return b[o] | (b[o + 1] << 8)
-
-
-def _u32(b, o):
-    """Little-endian uint32 from bytes at offset o."""
-    return b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)
-
-
-def _zip_safe_path(name):
-    """Return a cleaned, safe destination path for a ZIP entry, or None if unsafe."""
-    name = name.replace("\\", "/")
-    while name.startswith("/"):
-        name = name[1:]
-    if not name or name.endswith("/"):
-        return None
-    for part in name.split("/"):
-        if part == ".." or part == ".":
-            return None
-    if name.startswith("__MACOSX/") or name.startswith("."):
-        return None
-    top = name.split("/")[0]
-    if top in ("code.py", "boot.py", "safemode.py"):
-        return name if "/" not in name else None
-    if top in ("lib", "assets", "knowco2"):
-        return name
-    return None
-
-
 def _zip_ensure_dir(path):
     parts = path.split("/")
     absolute = path.startswith("/")
@@ -930,79 +935,6 @@ def _fs_junk_cleanup(root="/"):
     return freed[0]
 
 
-def _parse_zip_entries(zip_path):
-    """Parse a ZIP Central Directory; return (entries, None) or (None, error).
-    Uses direct little-endian byte reads (no struct.unpack_from), which avoids
-    a CircuitPython struct edge case seen on some builds."""
-    try:
-        with open(zip_path, "rb") as f:
-            f.seek(0, 2)
-            file_size = f.tell()
-            if file_size < 22:
-                return None, "File too small to be a ZIP"
-            scan_size = min(file_size, 65558)
-            f.seek(file_size - scan_size)
-            tail = f.read(scan_size)
-            eocd_rel = tail.rfind(b"PK\x05\x06")
-            if eocd_rel < 0:
-                return None, "Not a valid ZIP (no EOCD signature)"
-            eocd = tail[eocd_rel: eocd_rel + 22]
-            if len(eocd) < 22:
-                return None, "Truncated EOCD record"
-            # EOCD: sig(0) ... totalEntries(10,H) cdSize(12,I) cdOffset(16,I)
-            if _u32(eocd, 0) != 0x06054b50:
-                return None, "Bad EOCD signature"
-            total_entries = _u16(eocd, 10)
-            cd_size = _u32(eocd, 12)
-            cd_offset = _u32(eocd, 16)
-            if cd_size > 65536:
-                return None, "Central Directory too large (>64 KB); ZIP64 not supported"
-            f.seek(cd_offset)
-            cd_data = f.read(cd_size)
-            if len(cd_data) < cd_size:
-                return None, "Truncated central directory"
-
-        CD_SZ = 46
-        entries = []
-        pos = 0
-        for _ in range(total_entries):
-            if pos + CD_SZ > len(cd_data):
-                break
-            # CD entry: sig(0,I) method(10,H) compSize(20,I) uncompSize(24,I)
-            #           nameLen(28,H) extraLen(30,H) commentLen(32,H) localOff(42,I)
-            if _u32(cd_data, pos) != 0x02014b50:
-                break
-            method = _u16(cd_data, pos + 10)
-            crc32 = _u32(cd_data, pos + 16)
-            comp_size = _u32(cd_data, pos + 20)
-            uncomp_size = _u32(cd_data, pos + 24)
-            name_len = _u16(cd_data, pos + 28)
-            extra_len = _u16(cd_data, pos + 30)
-            comment_len = _u16(cd_data, pos + 32)
-            local_off = _u32(cd_data, pos + 42)
-            raw_name = cd_data[pos + CD_SZ: pos + CD_SZ + name_len]
-            try:
-                name = raw_name.decode("utf-8")
-            except Exception:
-                name = raw_name.decode("latin-1")
-            pos += CD_SZ + name_len + extra_len + comment_len
-            if name.endswith("/"):
-                continue
-            if method not in (0, 8):
-                continue
-            entries.append({
-                "name": name,
-                "local_off": local_off,
-                "comp_size": comp_size,
-                "uncomp_size": uncomp_size,
-                "method": method,
-                "crc": crc32,
-            })
-        return entries, None
-    except Exception as e:
-        return None, "ZIP parse error: " + str(e)
-
-
 def _wd_feed():
     """Feed the hardware watchdog; safe no-op when absent."""
     try:
@@ -1012,344 +944,143 @@ def _wd_feed():
         pass
 
 
-def _extract_zip_entry_to_file(zip_path, entry, dest_path):
-    """Extract one STORED/DEFLATE entry to dest_path. Returns (ok, message).
-    Local-header fields are read by direct byte indexing (no struct.unpack_from).
+# Empty on-device; tests set this to a temporary sandbox, never the host root.
+_OTA_FS_ROOT = ""
 
-    RC-48v2: feeds the watchdog on BOTH paths (the DEFLATE branch previously
-    never fed it — a WDT reset mid-write truncated files in place), and
-    verifies the written bytes against the central-directory CRC-32 so a
-    silently corrupt write can never be installed."""
-    import gc as _gc
-    try:
-        import binascii as _ba
-        _crc32 = _ba.crc32
-    except Exception:
-        _crc32 = None
 
-    method = entry["method"]
-    local_off = entry["local_off"]
-    comp_size = entry["comp_size"]
-    uncomp_size = entry["uncomp_size"]
-    want_crc = entry.get("crc")
-
-    LFH_SZ = 30
-
-    try:
-        with open(zip_path, "rb") as zf:
-            zf.seek(local_off)
-            lhdr = zf.read(LFH_SZ)
-            if len(lhdr) < LFH_SZ:
-                return False, "Truncated local file header"
-            # LFH: sig(0,I) ... nameLen(26,H) extraLen(28,H)
-            if _u32(lhdr, 0) != 0x04034b50:
-                return False, "Bad local file header signature"
-            name_len = _u16(lhdr, 26)
-            extra_len = _u16(lhdr, 28)
-            # Seek past variable-length name and extra fields to reach data
-            data_start = local_off + LFH_SZ + name_len + extra_len
-            zf.seek(data_start)
-
-            _zip_ensure_dir(dest_path)
-
-            got_crc = 0
-            if method == 0:  # STORED
-                written = 0
-                with open(dest_path, "wb") as df:
-                    while written < uncomp_size:
-                        chunk = zf.read(min(512, uncomp_size - written))
-                        if not chunk:
-                            return False, "Premature end of STORED data at byte %d" % written
-                        df.write(chunk)
-                        if _crc32 is not None:
-                            got_crc = _crc32(chunk, got_crc)
-                        written += len(chunk)
-                        _wd_feed()
-
-            elif method == 8:  # DEFLATE
-                import zlib as _zlib
-                _gc.collect()
-                _wd_feed()
-                compressed = zf.read(comp_size)
-                if len(compressed) < comp_size:
-                    return False, "Premature end of DEFLATE data"
-                _wd_feed()
-                try:
-                    decompressed = _zlib.decompress(compressed, -15)
-                except Exception as ze:
-                    return False, "Decompression failed: " + str(ze)
-                del compressed
-                _gc.collect()
-                if len(decompressed) != uncomp_size:
-                    return False, ("Size mismatch: expected %d, got %d"
-                                   % (uncomp_size, len(decompressed)))
-                if _crc32 is not None:
-                    got_crc = _crc32(decompressed)
-                _wd_feed()
-                with open(dest_path, "wb") as df:
-                    df.write(decompressed)
-                del decompressed
-                _gc.collect()
-                _wd_feed()
-
-        # Verify what actually landed on flash, not just what we computed
-        # in RAM: re-read + CRC the file (512 B chunks, watchdog fed).
-        if _crc32 is not None and want_crc is not None:
-            got_crc &= 0xFFFFFFFF
-            if got_crc != want_crc:
-                return False, ("CRC mismatch in stream (want %08x got %08x)"
-                               % (want_crc, got_crc))
-            file_crc = 0
-            size_on_disk = 0
-            with open(dest_path, "rb") as vf:
-                while True:
-                    chunk = vf.read(512)
-                    if not chunk:
-                        break
-                    file_crc = _crc32(chunk, file_crc)
-                    size_on_disk += len(chunk)
-                    _wd_feed()
-            file_crc &= 0xFFFFFFFF
-            if size_on_disk != uncomp_size or file_crc != want_crc:
-                return False, ("CRC/size mismatch on flash (want %08x/%d "
-                               "got %08x/%d)" % (want_crc, uncomp_size,
-                                                 file_crc, size_on_disk))
-
-        return True, "OK"
-    except Exception as e:
-        return False, "Extract error: " + str(e)
+def _ota_path(path):
+    return _OTA_FS_ROOT + "/" + path.lstrip("/")
 
 
 def _process_zip_update(conn, zip_path):
-    """Install a ZIP update: validate, extract allowed paths, swap code.py, reboot."""
+    """Verify every signed byte first, then stage/commit with a durable floor.
+
+    Per-file rename is not an atomic whole-image update. Interrupted commits
+    may require the physical service path; only exact pending manifests retry.
+    """
     import os as _oz
     import gc as _gcz
-
-    log("ota", "Parsing ZIP package...")
-    entries, err = _parse_zip_entries(zip_path)
-    if entries is None:
-        try: _oz.remove(zip_path)
-        except Exception: pass
-        _send_ota_result(conn, False, "ZIP parse failed: " + (err or "unknown"))
-        return
-
-    if not entries:
-        try: _oz.remove(zip_path)
-        except Exception: pass
-        _send_ota_result(conn, False, "ZIP is empty - no files found.")
-        return
-
-    safe = []
-    skipped = []
-    for e in entries:
-        dest = _zip_safe_path(e["name"])
-        if dest:
-            safe.append((dest, e))
-        else:
-            skipped.append(e["name"])
-
-    if not safe:
-        try: _oz.remove(zip_path)
-        except Exception: pass
-        _send_ota_result(conn, False,
-            "ZIP contains no installable files. "
-            "Allowed top-level names: code.py, boot.py, lib/, assets/, knowco2/. "
-            "Found: " + ", ".join(e["name"] for e in entries[:8]))
-        return
+    from .. import ota_security
 
     try:
         if state._wd is not None:
             state._wd.timeout = 90
     except Exception:
         pass
+    try:
+        plan = ota_security.verify_package(zip_path, watchdog=_wd_feed)
+    except Exception as error:
+        try: _oz.remove(zip_path)
+        except Exception: pass
+        _send_ota_result(conn, False, "Signed OTA rejected: " + str(error) +
+                         ". No live firmware files were changed.")
+        return
+    safe = [(e["name"], e) for e in plan["entries"]]
+    safe.sort(key=lambda item: (item[0] == "code.py", item[0]))
+    stage_root = _ota_path("ota_staged")
 
-    # ------------------------------------------------------------------
-    # RC-48v2 TRANSACTIONAL INSTALL
-    # ------------------------------------------------------------------
-    # The previous flow extracted every file IN PLACE and treated per-file
-    # failures as mere warnings before rebooting. Any interruption
-    # (watchdog reset, MemoryError, power blip) left a truncated file —
-    # e.g. a half-written helpers.py → "ImportError: can't import name
-    # log" at every subsequent boot, with the web server dead so OTA
-    # itself is unreachable.
-    #
-    # New flow: PHASE 1 extracts everything to /ota_staged/ and verifies
-    # each file's CRC-32 against the ZIP central directory. ANY failure
-    # aborts with the live firmware untouched. PHASE 2 commits by
-    # renaming staged files into place — renames are milliseconds each
-    # and can never yield a truncated file, so the vulnerable window
-    # shrinks from the whole extraction to a few dozen fast renames.
-    # ------------------------------------------------------------------
-    STAGE_ROOT = "/ota_staged"
-
-    def _rmtree(path):
+    def rmtree(path):
         try:
             for name in _oz.listdir(path):
                 child = path + "/" + name
-                try:
-                    if _oz.stat(child)[0] & 0x4000:  # S_IFDIR
-                        _rmtree(child)
-                    else:
-                        _oz.remove(child)
-                except Exception:
-                    pass
-            _oz.rmdir(path)
-        except Exception:
-            pass
-
-    def _abort(msg):
-        _rmtree(STAGE_ROOT)
-        try: _oz.remove(zip_path)
-        except Exception: pass
-        _send_ota_result(conn, False, msg + " Nothing was changed.")
-
-    _rmtree(STAGE_ROOT)  # clear leftovers from any earlier interrupted OTA
-
-    # ------------------------------------------------------------------
-    # RC-48v4 SPACE-AWARE MODE SELECTION
-    # ------------------------------------------------------------------
-    # Full staging needs the whole uncompressed tree on flash next to the
-    # live one. Small device filesystems (plus a resident zip) can't
-    # always afford that, so when space is short we fall back to per-file
-    # mode: extract ONE file to a temp, CRC-verify it, rename it into
-    # place, repeat. Interruption can leave a mix of old/new files but
-    # every file is COMPLETE (renames never truncate) and re-running the
-    # same OTA finishes the job. code.py is installed LAST so the main
-    # script only swaps after all modules have landed.
-    # ------------------------------------------------------------------
-    total_uncomp = sum(e["uncomp_size"] for _, e in safe)
-    free = _fs_free_bytes()
-    max_single = max(e["uncomp_size"] for _, e in safe)
-    per_file_mode = free is not None and free < total_uncomp + 49152
-    if per_file_mode and free < max_single + 32768:
-        _abort("Not enough flash space to install even file-by-file: "
-               "largest file is %d bytes, only %d free. Free up space "
-               "(e.g. delete /code.py.bak or unused assets) and retry."
-               % (max_single, free))
-        return
-    if per_file_mode:
-        log("ota", "low-space per-file mode: free=%d need=%d" % (free, total_uncomp))
-        safe.sort(key=lambda de: 1 if de[0] == "code.py" else 0)  # code.py last
-
-    if per_file_mode:
-        # ---- PER-FILE: stage one, verify, commit, repeat ----------------
-        installed = []
-        tmp = STAGE_ROOT + "/stagefile.tmp"
-        for dest, e in safe:
-            _wd_feed()
-            ok, msg = _extract_zip_entry_to_file(zip_path, e, tmp)
-            _gcz.collect()
-            if not ok:
-                _rmtree(STAGE_ROOT)
-                _send_ota_result(conn, False,
-                    "OTA stopped at %s: %s. %d/%d files were installed "
-                    "(all complete); re-run this same OTA to finish." %
-                    (dest, msg, len(installed), len(safe)))
-                return
-            try:
-                if dest == "code.py":
-                    try: _oz.remove("/code.py.bak")
-                    except Exception: pass
-                    try: _oz.rename("/code.py", "/code.py.bak")
-                    except Exception: pass
+                if _oz.stat(child)[0] & 0x4000:
+                    rmtree(child)
                 else:
-                    try: _oz.remove("/" + dest)
-                    except Exception: pass
-                _zip_ensure_dir("/" + dest)
-                _oz.rename(tmp, "/" + dest)
-                installed.append(dest)
-            except Exception as re_err:
-                _rmtree(STAGE_ROOT)
-                _send_ota_result(conn, False,
-                    "Commit failed at %s after %d/%d files: %s. "
-                    "Re-run this OTA to finish (idempotent)." %
-                    (dest, len(installed), len(safe), str(re_err)))
-                return
-        _rmtree(STAGE_ROOT)
+                    _oz.remove(child)
+            _oz.rmdir(path)
+        except OSError:
+            pass
+
+    def abort(message):
+        rmtree(stage_root)
         try: _oz.remove(zip_path)
         except Exception: pass
-        summary = ("Installed and CRC-verified %d files (low-space "
-                   "per-file mode)." % len(installed))
-        if skipped:
-            summary += " Skipped (outside allowed paths): " + ", ".join(skipped[:4]) + "."
-        _send_ota_result(conn, True, summary + " Rebooting in 3 seconds.")
-        time.sleep(3)
-        try:
-            if microcontroller is not None:
-                microcontroller.reset()
-        except Exception:
-            pass
-        try:
-            import supervisor as _sup
-            _sup.reload()
-        except Exception:
-            pass
-        return
+        _send_ota_result(conn, False, message + ". No live firmware files were changed.")
 
-    # ---- PHASE 1: extract + CRC-verify everything into staging --------
-    staged = []  # (final_dest, staged_path)
-    for dest, e in safe:
-        staged_path = STAGE_ROOT + "/" + dest
-        ok, msg = _extract_zip_entry_to_file(zip_path, e, staged_path)
-        _wd_feed()
+    def extract(entry, target):
+        _zip_ensure_dir(target)
+        ota_security.extract_verified_entry(zip_path, entry, target, watchdog=_wd_feed)
         _gcz.collect()
-        if not ok:
-            _abort("OTA aborted at %s: %s." % (dest, msg))
-            return
-        staged.append((dest, staged_path))
 
-    # code.py sanity check runs against the staged copy.
-    has_code = any(d == "code.py" for d, _ in staged)
-    if has_code:
-        try:
-            with open(STAGE_ROOT + "/code.py", "rb") as _f:
-                _head = _f.read(64).lstrip(b"\xef\xbb\xbf")
-            _valid = (_head.startswith(b"#") or _head.startswith(b"import ") or
-                      _head.startswith(b"from ") or _head.startswith(b"\n#") or
-                      _head.startswith(b"\r\n#"))
-            if not _valid:
-                _abort("code.py in ZIP does not look like Python source "
-                       "(first bytes: %r)." % _head[:16])
-                return
-        except Exception as ce:
-            _abort("Cannot verify staged code.py: " + str(ce))
-            return
+    def commit(name, staged):
+        target = _ota_path(name)
+        if name == "code.py":
+            try: _oz.remove(_ota_path("code.py.bak"))
+            except OSError: pass
+            try: _oz.rename(target, _ota_path("code.py.bak"))
+            except OSError: pass
+        else:
+            try: _oz.remove(target)
+            except OSError: pass
+        _zip_ensure_dir(target)
+        _oz.rename(staged, target)
+        # A stale source/bytecode counterpart can shadow the verified update.
+        # Entry points deliberately stay source; remove module aliases only.
+        counterpart = None
+        if name.startswith(("knowco2/", "lib/")):
+            if name.endswith(".mpy"):
+                counterpart = target[:-4] + ".py"
+            elif name.endswith(".py"):
+                counterpart = target[:-3] + ".mpy"
+        if counterpart is not None:
+            try: _oz.remove(counterpart)
+            except OSError:
+                try: _oz.stat(counterpart)
+                except OSError: pass
+                else: raise ValueError("Could not remove stale module alias")
 
-    # ---- PHASE 2: commit — fast per-file renames into place ------------
-    installed = []
-    for dest, staged_path in staged:
-        _wd_feed()
-        try:
-            if dest == "code.py":
-                # Keep the rollback copy of the previous main script.
-                try: _oz.remove("/code.py.bak")
-                except Exception: pass
-                try: _oz.rename("/code.py", "/code.py.bak")
-                except Exception: pass
-            else:
-                try: _oz.remove("/" + dest)
-                except Exception: pass
-            _zip_ensure_dir("/" + dest)
-            _oz.rename(staged_path, "/" + dest)
-            installed.append(dest)
-        except Exception as re_err:
-            # Mid-commit failure: files are a mix of old and new, but every
-            # file is COMPLETE (renames don't truncate). Report precisely.
-            _send_ota_result(conn, False,
-                "Commit failed at %s after installing %d/%d files: %s. "
-                "Re-run this OTA to finish (idempotent)." %
-                (dest, len(installed), len(staged), str(re_err)))
-            return
-
-    _rmtree(STAGE_ROOT)
+    rmtree(stage_root)
+    free = _fs_free_bytes()
+    # Full staging is required. Do not silently fall back to committing files
+    # while extracting a package: that increases the mixed-version window.
+    # This is a mitigation, NOT atomic whole-image/power-fail recovery.
+    cluster = 4096
+    directories = set()
+    stage_bytes = 0
+    for name, entry in safe:
+        stage_bytes += max(cluster, ((entry["uncomp_size"] + cluster - 1) // cluster) * cluster)
+        parts = name.split("/")[:-1]
+        for count in range(1, len(parts) + 1):
+            directories.add("/".join(parts[:count]))
+    required = stage_bytes + (len(directories) + 1) * cluster + 98304
+    if free is None or free < required:
+        abort("Not enough verified free space for full staging and recovery reserve")
+        return
+    staged = []
+    try:
+        for name, entry in safe:
+            target = stage_root + "/" + name
+            extract(entry, target)
+            staged.append((name, target))
+    except Exception as error:
+        abort("Staging failed: " + str(error))
+        return
+    # Never replace an executable before the antirollback reservation is durable.
+    try:
+        ota_security.reserve_version(plan)
+    except Exception as error:
+        abort("Version reservation failed: " + str(error))
+        return
+    installed = 0
+    try:
+        for name, target in staged:
+            _wd_feed()
+            commit(name, target)
+            installed += 1
+        ota_security.complete_version(plan)
+    except Exception as error:
+        rmtree(stage_root)
+        _send_ota_result(conn, False,
+            "OTA interrupted after %d/%d files: %s. Retry this exact signed OTA; "
+            "physical service recovery may be required." % (installed, len(safe), error))
+        return
+    rmtree(stage_root)
     try: _oz.remove(zip_path)
     except Exception: pass
-
-    summary = "Installed and CRC-verified %d files." % len(installed)
-    if skipped:
-        summary += " Skipped (outside allowed paths): " + ", ".join(skipped[:4]) + "."
-
-    _send_ota_result(conn, True, summary + " Rebooting in 3 seconds.")
+    label = "TEST ONLY public-key fixture. " if plan["test_only"] else ""
+    mode = " (full staging)"
+    _send_ota_result(conn, True, label + "Installed and SHA-256 verified %d files%s. "
+                     "Rebooting in 3 seconds." % (installed, mode))
     time.sleep(3)
     try:
         if microcontroller is not None:
@@ -1364,95 +1095,58 @@ def _process_zip_update(conn, zip_path):
 
 
 def handle_update_route(conn, params, method=b"GET", raw_headers=b""):
-    """OTA firmware update. GET shows the form; POST installs a .py or .zip.
+    """Signed ZIP upload only; never install arbitrary Python or fetched URLs.
 
-    SECURITY: every OTA operation (file upload, URL download, ZIP) requires
-    either the admin password (constant-time compared) or a live
-    physical-presence unlock (hold buttons A + B for 3 s → 5-minute window).
-    A device with no admin password set is NOT open — physical presence is
-    then the only way in."""
-    s = state.settings
-    if not ota_authorized(params):
-        admin_pw_set = bool(s.get("admin_password", "") or "")
-        if method == b"POST":
-            # Never stream/accept a body from an unauthorized client.
-            _send_ota_result(conn, False,
-                "Unauthorized: OTA is locked. Hold buttons A + B on the "
-                "device for 3 seconds to unlock for 5 minutes"
-                + (", or supply the admin password." if admin_pw_set else "."))
-            return
-        pw_form = ""
-        if admin_pw_set:
-            pw_form = """<form method='POST' action='/update'>
-<label>Password<br><input type='password' name='pw'></label><br>
-<button type='submit'>Unlock</button></form>
-<p style='color:#aaa'>or</p>"""
-        login_html = """<!DOCTYPE html>
-<html><head><meta charset='utf-8'><title>OTA Update - Locked</title>
-<meta name='viewport' content='width=device-width, initial-scale=1'>
-<style>body{font-family:sans-serif;background:#0b0b0b;color:#eee;margin:0}
-.wrap{max-width:480px;margin:0 auto;padding:16px;text-align:center}
-input{padding:6px;border-radius:4px;border:1px solid #444;background:#111;color:#eee;font-size:14px;width:80%;max-width:260px}
-button{margin-top:16px;padding:8px 16px;border-radius:4px;border:1px solid #00bcd4;background:#00bcd4;color:#000;font-weight:600;cursor:pointer}
-.hint{margin-top:20px;padding:12px;border:1px solid #333;border-radius:6px;background:#151515;text-align:left}
-</style></head><body><div class='wrap'>
-<h1>Know CO&#8322; OTA</h1><p>Firmware updates are locked.</p>
-""" + pw_form + """
-<div class='hint'><strong>Physical unlock:</strong> hold buttons
-<strong>A</strong> and <strong>B</strong> on the device together for
-3&nbsp;seconds. The screen will show &ldquo;OTA unlocked&rdquo; and this page
-will accept updates for 5&nbsp;minutes. Then reload this page.</div>
-<p><a href='/' style='color:#00bcd4;'>Back to settings</a></p>
-</div></body></html>"""
-        header, body = make_html_response(login_html)
-        send_all(conn, header)
-        send_all(conn, body)
+    Every install requires the live A+B code. The admin password is also
+    mandatory on STA, and on the setup AP when configured.
+    Upload credentials travel in a header, never a URL or rendered response.
+    """
+    if method not in (b"GET", b"HEAD", b"POST"):
+        _api_error(conn, 405, "method_not_allowed", "Use GET or POST")
         return
+    if method == b"POST":
+        if "firmware_url" in params:
+            _api_error(conn, 400, "signed_upload_required", "Only signed ZIP uploads are supported")
+            return
+        if params.get("check") == "1" and "upload" not in params:
+            # A preflight never grants access to a subsequent request.
+            allowed = ota_authorized(params)
+            _send_json(conn, {"ok": allowed, "unlocked": ota_unlock_active()})
+            return
+        if params.get("upload") != "1":
+            _api_error(conn, 400, "signed_upload_required", "Upload a signed OTA ZIP")
+            return
+        if not ota_authorized(params):
+            _api_error(conn, 403, "physical_setup_required",
+                       "Unauthorized. Enter the A+B code and required settings password."
+                       if ota_unlock_active() else "OTA is locked. Hold A+B for 3 seconds.")
+            return
 
-    # --- FILE UPLOAD: POST with ?upload=1, raw binary body ---
-    if method == b"POST" and params.get("upload") == "1":
-        try:
-            with open(SETTINGS_FILE, "rb") as _sf:
-                _sdata = _sf.read()
-            with open(SETTINGS_FILE + ".bak", "wb") as _bf:
-                _bf.write(_sdata)
-        except Exception:
-            pass
-        try:
-            import os as _pre_os
-            try: _pre_os.remove("/update.tmp")
-            except Exception: pass
-            try: _pre_os.remove("/code.py.bak")
-            except Exception: pass
-        except Exception:
-            pass
-
+        # Raw signed ZIP upload.
+        content_length = _request_content_length(raw_headers)
+        if content_length <= 0 or content_length > config.OTA_MAX_BYTES:
+            _api_error(conn, 413, "invalid_upload_size", "A bounded nonempty signed ZIP is required")
+            return
+        # Consume the code before any write, including a rejected package.
+        access.close_unlock_window()
         # RC-48v4: reclaim junk (macOS metadata, stale OTA artifacts) and
         # refuse the upload EARLY if it cannot fit, instead of dying with
         # ENOSPC halfway through the stream.
         _freed = _fs_junk_cleanup()
         if _freed:
             log("ota", "pre-upload cleanup freed %d bytes" % _freed)
-        _need = None
-        try:
-            _low = raw_headers.lower()
-            _ix = _low.find(b"content-length:")
-            if _ix >= 0:
-                _end = _low.find(b"\r\n", _ix)
-                _need = int(_low[_ix + 15:_end].strip())
-        except Exception:
-            _need = None
+        _need = content_length
         _free = _fs_free_bytes()
         if _need is not None and _free is not None and _need + 16384 > _free:
             _send_ota_result(conn, False,
                 "Not enough flash space for the upload: need %d bytes plus "
                 "working room, %d free (junk cleanup already reclaimed %d). "
-                "Free up space (e.g. delete /code.py.bak or unused assets) "
-                "and try again." % (_need, _free, _freed))
+                "Use service-volume recovery or a smaller supported package; "
+                "keep your known-good recovery backup." % (_need, _free, _freed))
             return
 
         tmp_path = "/update.tmp"
-        ok, msg = stream_request_body_to_file(conn, raw_headers, tmp_path)
+        ok, msg = stream_request_body_to_file(conn, raw_headers, tmp_path, max_bytes=config.OTA_MAX_BYTES)
         if not ok:
             _send_ota_result(conn, False, "Upload failed: " + msg)
             try:
@@ -1479,263 +1173,129 @@ will accept updates for 5&nbsp;minutes. Then reload this page.</div>
             _process_zip_update(conn, zip_path)
             return
 
-        _head_str = _magic + b""
-        try:
-            with open(tmp_path, "rb") as _f:
-                _head_str = (_magic + _f.read(60)).lstrip(b"\xef\xbb\xbf")
-        except Exception:
-            pass
-        _valid = (
-            _head_str.startswith(b"#") or
-            _head_str.startswith(b"import ") or
-            _head_str.startswith(b"from ") or
-            _head_str.startswith(b"\n#") or
-            _head_str.startswith(b"\r\n#")
-        )
-        if not _valid:
-            import os as _os2
-            _os2.remove(tmp_path)
-            _send_ota_result(conn, False,
-                "Upload rejected: file is not a ZIP package and does not look like "
-                "Python source (first bytes: %r). Aborting - nothing changed." % _head_str[:16])
-            return
         try:
             import os as _os
-            try: _os.remove("/code.py.bak")
-            except Exception: pass
-            try: _os.rename("/code.py", "/code.py.bak")
-            except Exception: pass
-            _os.rename(tmp_path, "/code.py")
-        except Exception as e:
-            _send_ota_result(conn, False, "File rename failed: " + str(e))
-            return
-        _send_ota_result(conn, True, "Firmware uploaded and written to /code.py. Rebooting in 3 seconds.")
-        time.sleep(3)
-        try:
-            if microcontroller is not None:
-                microcontroller.reset()
+            _os.remove(tmp_path)
         except Exception:
             pass
-        try:
-            import supervisor as _sup
-            _sup.reload()
-        except Exception:
-            pass
+        _send_ota_result(conn, False, "Only signed OTA ZIP packages are accepted. Nothing was installed.")
         return
 
-    # --- URL DOWNLOAD: POST with firmware_url ---
-    if method == b"POST" and "firmware_url" in params:
-        fw_url = params.get("firmware_url", "").strip()
-        if not fw_url:
-            _send_ota_result(conn, False, "No URL provided.")
-            return
-        if state.wifi_mode != config.WIFI_MODE_STA or wifi is None or not wifi.radio.connected:
-            _send_ota_result(conn, False, "Must be in STA (WiFi) mode to download firmware.")
-            return
-        try:
-            with open(SETTINGS_FILE, "rb") as _sf:
-                _sdata = _sf.read()
-            with open(SETTINGS_FILE + ".bak", "wb") as _bf:
-                _bf.write(_sdata)
-        except Exception:
-            pass
-        try:
-            import ssl as _ssl
-            import adafruit_requests as _requests
-            pool = socketpool.SocketPool(wifi.radio)
-            if fw_url.startswith("https"):
-                _ssl_ctx = _ssl.create_default_context()
-                session = _requests.Session(pool, _ssl_ctx)
-            else:
-                session = _requests.Session(pool)
-            response = session.get(fw_url, timeout=30)
-            if response.status_code != 200:
-                _send_ota_result(conn, False, "HTTP %d fetching firmware." % response.status_code)
-                return
-            tmp_path = "/code.py.ota"
-            try:
-                if state._wd is not None:
-                    state._wd.timeout = 90
-            except Exception:
-                pass
-            with open(tmp_path, "wb") as f:
-                try:
-                    for chunk in response.iter_content(chunk_size=512):
-                        if chunk:
-                            f.write(chunk)
-                            try:
-                                if state._wd is not None:
-                                    state._wd.feed()
-                            except Exception:
-                                pass
-                except AttributeError:
-                    f.write(response.content)
-            response.close()
-            try:
-                with open(tmp_path, "rb") as _f:
-                    _head = _f.read(64)
-                _head_str = _head.lstrip(b"\xef\xbb\xbf")
-                _valid = (
-                    _head_str.startswith(b"#") or
-                    _head_str.startswith(b"import ") or
-                    _head_str.startswith(b"from ") or
-                    _head_str.startswith(b"\n#") or
-                    _head_str.startswith(b"\r\n#")
-                )
-                if not _valid:
-                    import os as _os2
-                    _os2.remove(tmp_path)
-                    _send_ota_result(conn, False,
-                        "Download rejected: file does not appear to be valid Python "
-                        "(first bytes: %r). Existing firmware unchanged." % _head[:16])
-                    return
-            except Exception as check_err:
-                _send_ota_result(conn, False, "Could not verify downloaded file: " + str(check_err))
-                return
-            try:
-                import os as _os
-                try: _os.remove("/code.py.bak")
-                except Exception: pass
-                try: _os.rename("/code.py", "/code.py.bak")
-                except Exception: pass
-                _os.rename(tmp_path, "/code.py")
-            except Exception as rename_err:
-                _send_ota_result(conn, False, "File rename failed: " + str(rename_err))
-                return
-            _send_ota_result(conn, True, "Firmware downloaded and written to /code.py. Rebooting in 3 seconds.")
-            time.sleep(3)
-            try:
-                if microcontroller is not None:
-                    microcontroller.reset()
-            except Exception:
-                pass
-            try:
-                import supervisor as _sup
-                _sup.reload()
-            except Exception:
-                pass
-        except Exception as ota_err:
-            _send_ota_result(conn, False, "OTA error: " + str(ota_err))
+    if not ota_unlock_active():
+        header, body = make_html_response("""<!doctype html>
+<meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'>
+<title>KnowCO2 maintenance</title>
+<p>Firmware updates and factory reset are locked.</p>
+<p>Hold A + B on the device for 3 seconds, then reload this page.
+The screen shows a 6-digit code for 5 minutes.</p>
+<a href='/'>Back to settings</a>""")
+        send_all(conn, header)
+        send_all(conn, body)
         return
 
-    # --- GET: show the combined update form ---
-    _pw_raw = params.get("pw", "")
-    # The password lands in two different contexts, each with its own
-    # escaping: a single-quoted HTML attribute (entity-escape) and a
-    # single-quoted JS string inside <script> (backslash-escape; entities
-    # are NOT decoded there).
-    pw_attr = (_pw_raw.replace("&", "&amp;").replace("<", "&lt;")
-               .replace(">", "&gt;").replace('"', "&quot;")
-               .replace("'", "&#39;"))
-    pw_js = (_pw_raw.replace("\\", "\\\\").replace("'", "\\'")
-             .replace("<", "\\x3c").replace(">", "\\x3e"))
-    pw_field = ("<input type='hidden' name='pw' value='%s'>" % pw_attr) if _pw_raw else ""
     form_html = """<!DOCTYPE html>
-<html><head><meta charset='utf-8'><title>KnowCO2 - OTA Update</title>
+<html><head><meta charset='utf-8'><title>KnowCO2 - Signed OTA Update</title>
 <meta name='viewport' content='width=device-width, initial-scale=1'>
 <style>
-body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#0b0b0b;color:#eee;margin:0}
-.wrap{max-width:640px;margin:0 auto;padding:16px}
-h1{color:#00bcd4;margin-top:8px}
-h2{font-size:16px;color:#aaa;margin:20px 0 4px}
-label{display:block;margin-top:10px;font-size:14px}
-input[type=text],input[type=url]{width:100%;box-sizing:border-box;padding:8px;border-radius:4px;border:1px solid #444;background:#111;color:#eee;font-size:14px}
-.drop-zone{border:2px dashed #444;border-radius:8px;padding:24px;text-align:center;cursor:pointer;transition:border-color .2s;margin-top:8px}
-.drop-zone.dragover,.drop-zone:hover{border-color:#00bcd4}
-.drop-zone input[type=file]{display:none}
-.drop-zone p{margin:4px 0;color:#aaa;font-size:14px}
-.drop-zone .sub{font-size:12px;color:#666;margin-top:4px}
-#upload-btn,#url-btn{margin-top:12px;padding:8px 20px;border-radius:4px;border:1px solid #e53935;background:#e53935;color:#fff;font-weight:600;cursor:pointer;font-size:14px;display:inline-block}
-#upload-btn:disabled,#url-btn:disabled{opacity:.5;cursor:not-allowed}
-.warn{color:#ffb300;font-size:13px;margin-top:8px}
-.info{background:#111;border:1px solid #333;border-radius:6px;padding:12px 14px;margin-top:10px;font-size:13px;color:#bbb;line-height:1.6}
-.info code{background:#1e1e1e;padding:1px 5px;border-radius:3px;font-size:12px;color:#80cbc4}
-.info pre{background:#1e1e1e;padding:10px;border-radius:4px;overflow-x:auto;font-size:12px;color:#80cbc4;margin:6px 0 0}
-.progress{display:none;margin-top:8px;font-size:13px;color:#aaa}
-a{color:#00bcd4}
-hr{border:none;border-top:1px solid #333;margin:20px 0}
+body{font-family:sans-serif;background:#0b0b0b;color:#eee;margin:0}
+.wrap{max-width:640px;margin:auto;padding:16px}h1,a{color:#00bcd4}
+label{display:block;margin:14px 0}input,button{font:inherit;padding:10px;max-width:100%;box-sizing:border-box}
+input{background:#151515;color:#eee;border:1px solid #555;border-radius:4px}
+button{background:#b71c1c;color:white;border:0;border-radius:4px;cursor:pointer}
+button:disabled{opacity:.5}p{line-height:1.5}.warn{color:#ffca28}
 </style></head><body><div class='wrap'>
-<h1>OTA Update</h1>
-<p class='warn'>&#9888; Settings are backed up automatically before every update and restored on reboot if needed.</p>
-
-<h2>Option 1 &mdash; Upload from your computer</h2>
-<div class='drop-zone' id='drop-zone' onclick="document.getElementById('fw-file-input').click()">
-  <p>&#128230; Drag &amp; drop a <code>.zip</code> package <em>or</em> a <code>.py</code> firmware file</p>
-  <p class='sub'>ZIP updates firmware + libraries + boot.py + assets &nbsp;|&nbsp; .py updates firmware only</p>
-  <input type='file' id='fw-file-input' accept='.py,.zip,.txt'>
-</div>
-<div class='progress' id='upload-progress'>Uploading...</div>
-<button id='upload-btn' disabled onclick='doUpload()'>Upload &amp; Install</button>
-
-<div class='info'>
-<strong>Building a full-update ZIP package</strong><br>
-Include any combination of these top-level paths:<br>
-<code>code.py</code> &nbsp; <code>boot.py</code> &nbsp; <code>lib/</code> &nbsp; <code>assets/</code> &nbsp; <code>knowco2/</code><br><br>
-macOS &amp; Linux:
-<pre>zip -r knowco2-update.zip code.py boot.py knowco2/ lib/ assets/</pre>
-Any file outside those paths is safely ignored.<br>
-<strong>Your settings (Wi-Fi, thresholds, etc.) are never touched by an update.</strong>
-</div>
-
-<hr>
-<h2>Option 2 &mdash; Download from a URL (STA mode only)</h2>
-<form method='POST' action='/update'>""" + pw_field + """
-<label>Firmware or package URL<br><input type='url' name='firmware_url' placeholder='http://192.168.1.x/firmware.py'></label>
-<button id='url-btn' type='submit'>Download &amp; Install</button>
-</form>
-
-<p style='margin-top:20px'><a href='/'>&#8592; Back to Settings</a></p>
-</div>
-<script>
-var _file = null;
-var _pw = '""" + pw_js + """';
-var dz = document.getElementById('drop-zone');
-var fi = document.getElementById('fw-file-input');
-var ub = document.getElementById('upload-btn');
-var pr = document.getElementById('upload-progress');
-
-function _label(f){
-  var ext = f.name.split('.').pop().toLowerCase();
-  var type = ext === 'zip' ? 'package' : 'firmware';
-  return '\\u2713 ' + f.name + ' (' + Math.round(f.size/1024) + ' KB) \u2014 ' + type + ' update';
+<h1>Signed OTA Update</h1>
+<p class='warn'>Security test firmware: use a dedicated test device. Do not disconnect power during installation.</p>
+<p>Upload a ZIP signed by the verification key provisioned on this device. Unsigned ZIPs,
+Python files and URL downloads are not accepted.</p>
+<p>Enter the code shown after holding A + B for 3 seconds. In Wi-Fi client mode you
+must have a settings password. On the setup AP, enter it if configured.</p>
+<p class='warn'>The local portal uses HTTP. Use an isolated setup network.</p>
+<label>6-digit code from device<br>
+<input id='ota-code' inputmode='numeric' autocomplete='off' maxlength='6'></label>
+<label>Settings password for updates<br>
+<input type='password' id='ota-pw' maxlength='64' autocomplete='current-password'></label>
+<label>Signed OTA package<br><input type='file' id='fw-file-input' accept='.zip'></label>
+<button id='upload-btn' onclick='doUpload()'>Upload &amp; Install</button>
+<p id='upload-progress' role='status'></p>
+<p>Settings are preserved. Keep a local service-volume backup and the recovery image available.</p>
+<h2>Factory reset</h2>
+<p>The device code alone can erase Wi-Fi, cloud pairing, passwords, calibration notes
+and all other settings. Cloud account ownership stays unchanged.</p>
+<button onclick='doFactoryReset()'>Erase &amp; reset</button>
+<p id='reset-progress' role='status'></p>
+<p><a href='/'>Back to Settings</a></p>
+</div><script>
+function deviceCode(){
+  var code = document.getElementById('ota-code').value;
+  if (!/^[0-9]{6}$/.test(code)) { alert('Enter the 6-digit code shown on the device.'); return ''; }
+  return code;
 }
-fi.addEventListener('change', function(){
-  if (fi.files.length) { _file = fi.files[0]; ub.disabled = false; dz.querySelector('p').textContent = _label(_file); }
-});
-dz.addEventListener('dragover', function(e){ e.preventDefault(); dz.classList.add('dragover'); });
-dz.addEventListener('dragleave', function(){ dz.classList.remove('dragover'); });
-dz.addEventListener('drop', function(e){
-  e.preventDefault(); dz.classList.remove('dragover');
-  if (e.dataTransfer.files.length){ _file = e.dataTransfer.files[0]; ub.disabled = false; dz.querySelector('p').textContent = _label(_file); }
-});
-
 function doUpload(){
-  if (!_file) return;
-  var ext = _file.name.split('.').pop().toLowerCase();
-  var kind = ext === 'zip' ? 'full update package' : 'firmware file';
-  if (!confirm('Install ' + _file.name + ' as a ' + kind + '? The device will reboot.')) return;
-  ub.disabled = true;
-  pr.style.display = 'block';
-  pr.textContent = 'Uploading ' + _file.name + '...';
-  var url = '/update?upload=1' + (_pw ? '&pw=' + encodeURIComponent(_pw) : '');
-  var xhr = new XMLHttpRequest();
-  xhr.open('POST', url, true);
-  xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-  xhr.onload = function(){ pr.innerHTML = xhr.responseText; };
-  xhr.onerror = function(){ pr.textContent = 'Upload failed (network error)'; ub.disabled = false; };
-  xhr.upload.onprogress = function(e){
-    if (e.lengthComputable) {
-      var pct = Math.round(e.loaded/e.total*100);
-      if (pct < 100) pr.textContent = 'Uploading... ' + pct + '%';
-    }
+  var file = document.getElementById('fw-file-input').files[0];
+  var button = document.getElementById('upload-btn');
+  var progress = document.getElementById('upload-progress');
+  if (!file || !/\\.zip$/i.test(file.name)) { progress.textContent = 'Choose a signed ZIP package.'; return; }
+  var code = deviceCode();
+  if (!code || !confirm('Install ' + file.name + '? The device will reboot.')) return;
+  var pw = document.getElementById('ota-pw').value;
+  document.getElementById('ota-pw').value = '';
+  button.disabled = true;
+  progress.textContent = 'Checking code...';
+  var pre = new XMLHttpRequest();
+  pre.open('POST', '/update', true);
+  pre.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
+  pre.onload = function(){
+    var result = null;
+    try { result = JSON.parse(pre.responseText); } catch (e) {}
+    if (result && result.ok) { sendFile(file, code, pw, button, progress); return; }
+    button.disabled = false;
+    progress.textContent = 'Check the code and password. Hold A + B for a new code if needed.';
   };
-  xhr.upload.onload = function(){
-    pr.textContent = 'Writing firmware\u2026 do not disconnect';
-  };
-  xhr.send(_file);
+  pre.onerror = function(){ progress.textContent = 'Could not reach the device.'; button.disabled = false; };
+  pre.send('check=1&code=' + code + '&pw=' + encodeURIComponent(pw));
 }
-</script>
-</body></html>"""
+function sendFile(file, code, pw, button, progress){
+  progress.textContent = 'Uploading...';
+  var xhr = new XMLHttpRequest();
+  xhr.open('POST', '/update?upload=1', true);
+  xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+  xhr.setRequestHeader('X-KnowCO2-Code', code);
+  xhr.setRequestHeader('X-KnowCO2-Admin-Password', encodeURIComponent(pw));
+  document.getElementById('ota-code').value = '';
+  xhr.onload = function(){
+    button.disabled = false;
+    if ((xhr.getResponseHeader('Content-Type') || '').indexOf('application/json') >= 0) {
+      try { progress.textContent = JSON.parse(xhr.responseText).error.message; }
+      catch (e) { progress.textContent = 'Update request was rejected.'; }
+    } else { document.open(); document.write(xhr.responseText); document.close(); }
+  };
+  xhr.onerror = function(){ progress.textContent = 'Connection interrupted. Check the device before retrying.'; button.disabled = false; };
+  xhr.upload.onprogress = function(e){ if (e.lengthComputable) progress.textContent = 'Uploading... ' + Math.round(e.loaded/e.total*100) + '%'; };
+  xhr.upload.onload = function(){ progress.textContent = 'Verifying and installing; do not disconnect power.'; };
+  xhr.send(file);
+}
+
+function doFactoryReset(){
+  var c = deviceCode();
+  if (!c) return;
+  if (!confirm('Erase ALL settings on this device? This cannot be undone.')) return;
+  var rp = document.getElementById('reset-progress');
+  document.getElementById('ota-code').value = '';
+  rp.textContent = 'Erasing...';
+  var xhr = new XMLHttpRequest();
+  xhr.open('POST', '/api/v1/factory-reset', true);
+  xhr.setRequestHeader('Content-Type', 'application/json');
+  xhr.onload = function(){
+    var ok = false, msg = '';
+    try { var r = JSON.parse(xhr.responseText); ok = !!r.ok; msg = (r.error && r.error.message) || ''; } catch (e) {}
+    rp.textContent = ok ? 'Erased. The device is rebooting into setup mode.'
+                        : ('Reset refused: ' + (msg || 'check the code and try again.'));
+  };
+  xhr.onerror = function(){ rp.textContent = 'Reset failed (network error).'; };
+  xhr.send(JSON.stringify({code: c, confirm: 'ERASE'}));
+}
+</script></body></html>"""
     header, body = make_html_response(form_html)
     send_all(conn, header)
     send_all(conn, body)
@@ -1771,7 +1331,12 @@ def handle_root_route(conn, params, method=b"GET"):
         admin_pw = ""
     if admin_pw:
         provided_pw = params.get("pw")
-        if not provided_pw or not crypto.constant_time_equals(provided_pw, admin_pw):
+        if not provided_pw or not check_admin_password(provided_pw):
+            lock_note = ""
+            _lock_s = access.admin_lock_remaining()
+            if _lock_s:
+                lock_note = ("<p style='color:#ffb300'>Too many wrong passwords. Try again in "
+                             "%d seconds, or hold A + B on the device to clear the lock.</p>" % _lock_s)
             login_html = """<!DOCTYPE html>
 <html>
 <head>
@@ -1792,11 +1357,11 @@ def handle_root_route(conn, params, method=b"GET"):
   <div class='wrap'>
     <h1>Know CO&#8322;</h1>
     <p>Please enter the settings password to continue.</p>
-    <form method='POST' action='/'>
+    """ + lock_note + """<form method='POST' action='/'>
       <label>Password<br><input type='password' name='pw' autocomplete='off'></label>
       <button type='submit'>Unlock</button>
     </form>
-    <small>If you forget the password, you may need to reset the device to clear it.</small>
+    <small>Forgot it? Hold A + B on the device, open <a href='/update' style='color:#00bcd4'>Firmware Update</a> and use Factory reset.</small>
   </div>
 </body>
 </html>"""
@@ -1827,7 +1392,14 @@ def handle_root_route(conn, params, method=b"GET"):
         if "alerts" not in settings_params and s.get("alerts_enabled", False):
             settings_params["alerts"] = "on"
 
-        ap_changed = settings_mod.update_settings_from_params(settings_params)
+        try:
+            ap_changed = settings_mod.update_settings_from_params(settings_params)
+        except ValueError:
+            _api_error(conn, 422, "invalid_settings", "Check settings and password length (64 characters maximum)")
+            return
+        except RuntimeError:
+            _api_error(conn, 503, "settings_unavailable", "Could not safely store the new settings")
+            return
         runtime.update_visibility()
         runtime.refresh_text()
 
@@ -1927,7 +1499,7 @@ def handle_http_client():
     runtime.show_busy("web")  # RC-52: serving a page can block ~0.1-2.5 s
     try:
         state.last_http_ts = time.monotonic()  # someone is using the web UI
-        data = read_request_head(conn)
+        data = read_request_head(conn, max_bytes=config.HTTP_HEAD_MAX_BYTES)
         if not data:
             try: conn.close()
             except Exception: pass
@@ -1980,8 +1552,18 @@ def handle_http_client():
             send_all(conn, body)
             return
 
-        if method in (b"POST", b"PATCH") and not request_source_allowed(
-                data, _allowed_management_hosts()):
+        if method in (b"POST", b"PATCH") and not request_head_complete(data):
+            # The header block was cut off (oversized or stalled). Acting on
+            # it would mean deciding "no Origin header" from a partial head
+            # and reading leftover header bytes as the body.
+            header, body = build_response(
+                431, "text/plain; charset=utf-8",
+                b"Request header block incomplete or too large")
+            send_all(conn, header)
+            send_all(conn, body)
+            return
+
+        if not request_source_allowed(data, _allowed_management_hosts()):
             _api_error(
                 conn, 403, "invalid_request_source",
                 "Host or browser request source is not allowed",
@@ -1989,21 +1571,54 @@ def handle_http_client():
             return
 
         route, params = parse_query(path)
+        # Credentials must never enter browser history, referrers or URL logs.
+        # POST forms use the body; raw OTA uploads use a dedicated header.
+        if any(key in params for key in (
+                "pw", "code", "admin_password", "admin_pw", "sta_password",
+                "sta_password_2", "sta_password_3", "ap_password",
+                "cloud_device_token", "activation_token", "claim_code",
+                "mqtt_pass", "aio_key")):
+            _api_error(conn, 400, "credentials_in_url", "Send credentials in the request body or OTA header, never the URL")
+            return
+        if method in (b"GET", b"HEAD") and route == "/update" and any(
+                key in params for key in ("upload", "firmware_url")):
+            _api_error(conn, 405, "method_not_allowed", "Firmware installation requires POST")
+            return
+        if route in ("/", "/calibration", "/update") and method not in (b"GET", b"HEAD", b"POST"):
+            _api_error(conn, 405, "method_not_allowed", "Use GET or POST")
+            return
+        if route in ("/data", "/status", "/export.csv") and method not in (b"GET", b"HEAD"):
+            _api_error(conn, 405, "method_not_allowed", "Use GET")
+            return
+        if method in (b"POST", b"PATCH"):
+            # State-changing requests take their parameters from the body
+            # only. The query string keeps just the routing flag the OTA
+            # uploader needs, so a link or a cross-site form action can never
+            # carry settings, credentials or a firmware URL.
+            params = {"upload": params["upload"]} if route == "/update" and "upload" in params else {}
+        if route in ("/", "/calibration"):
+            provided = _header_value(data, "x-knowco2-admin-password")
+            if provided:
+                params["pw"] = provided
 
         _is_ota_upload = (route == "/update" and "upload" in params)
         is_api = route == "/api/v1" or route.startswith("/api/v1/")
         api_payload = {}
         if method in (b"POST", b"PATCH") and not _is_ota_upload:
             content_length = _request_content_length(data)
-            if content_length < 0 and is_api:
+            if content_length < 0:
                 _api_error(conn, 400, "invalid_content_length", "Content-Length is invalid")
                 return
-            if is_api and content_length > 4096:
-                _api_error(conn, 413, "payload_too_large", "API request exceeds 4096 bytes")
+            body_limit = 4096 if is_api else 8192
+            if content_length > body_limit:
+                _api_error(conn, 413, "payload_too_large", "Request body is too large")
                 return
             post_body = read_request_body(
                 conn, data, max_bytes=4096 if is_api else 8192
             )
+            if len(post_body) != content_length:
+                _api_error(conn, 400, "incomplete_body", "Request body is incomplete")
+                return
             if is_api:
                 content_type = _header_value(data, "content-type").lower()
                 if "application/json" not in content_type:
@@ -2031,6 +1646,14 @@ def handle_http_client():
                 except Exception:
                     pass
 
+        if _is_ota_upload:
+            # Raw ZIP data has no fields. Only headers carry upload credentials.
+            params["code"] = _header_value(data, "x-knowco2-code")
+            params["pw"] = url_decode(_header_value(data, "x-knowco2-admin-password"))
+        elif route == "/update" and "upload" in params:
+            _api_error(conn, 400, "signed_upload_required", "Use the signed ZIP uploader")
+            return
+
         if is_api:
             if route == "/api/v1/info":
                 if method not in (b"GET", b"HEAD"):
@@ -2053,6 +1676,8 @@ def handle_http_client():
                 handle_api_cloud_enabled_route(conn, method, api_payload)
             elif route == "/api/v1/onboarding":
                 handle_api_onboarding_route(conn, method, api_payload)
+            elif route == "/api/v1/factory-reset":
+                handle_api_factory_reset_route(conn, method, api_payload)
             else:
                 _api_error(conn, 404, "not_found", "Unknown local API route")
             return

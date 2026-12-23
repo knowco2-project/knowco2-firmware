@@ -73,9 +73,23 @@ for name in ("rtc", "storage", "mdns"):
 
 # ---- import firmware modules ----------------------------------------
 from knowco2 import state, config
-config_sleep_patch = None
 from knowco2.telemetry import cloud
-cloud.time.sleep = lambda s: None  # skip retry pauses in tests
+
+# Mock both functions together. A no-op sleep with a real monotonic clock
+# busy-spins for three seconds on every simulated memory retry.
+class RetryClock:
+    time = staticmethod(_time.time)
+
+    def __init__(self):
+        self.now = _time.monotonic()
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+cloud.time = RetryClock()
 
 # minimal runtime wiring
 state.settings = {"device_id": "KC2-TEST"}
@@ -85,7 +99,7 @@ state.cloud_device_token = "AAAA"
 state.wifi_mode = config.WIFI_MODE_STA
 state.socket_pool = None
 state._wd = None
-state.boot_time_mono = _time.monotonic() - 100000  # long uptime
+state.boot_time_mono = cloud.time.monotonic() - 100000  # long uptime
 
 # stub crypto to avoid hashlib specifics
 from knowco2 import crypto as crypto_mod
@@ -129,9 +143,11 @@ IDF["big"] = 80000
 POST_BEHAVIOR["mode"] = "memerr"
 before_cm = calls["cm_close_all"]
 before_posts = calls["posts"]
+started = cloud.time.monotonic()
 ok = cloud.cloud_send(payload)
 check("T3 MemoryError returns False", ok is False)
 check("T3 counter now 2", state.cloud_consec_memerr == 2)
+check("T3 waited through retry pause", cloud.time.monotonic() - started >= config.CLOUD_MEM_RETRY_PAUSE_S)
 check("T3 retried once before failing", calls["posts"] == before_posts + 2)
 check("T3 teardowns ran (retry + final)", calls["cm_close_all"] == before_cm + 2)
 check("T3 session dropped", state.cloud_session is None and state.cloud_ctx is None)
@@ -170,7 +186,7 @@ check("T7 hard reset after %d consecutive" % config.CLOUD_MEMERR_RESET_AFTER,
 # T8: reset suppressed during early uptime (reboot-loop guard)
 calls["mcu_reset"] = 0
 state.cloud_consec_memerr = 0
-state.boot_time_mono = _time.monotonic()  # just booted
+state.boot_time_mono = cloud.time.monotonic()  # just booted
 for _ in range(config.CLOUD_MEMERR_RESET_AFTER + 3):
     cloud.cloud_send(payload)
 check("T8 no reset within min-uptime window", calls["mcu_reset"] == 0)
@@ -178,13 +194,13 @@ check("T8 no reset within min-uptime window", calls["mcu_reset"] == 0)
 # T9: reset deferred while the web UI is in active use
 calls["mcu_reset"] = 0
 state.cloud_consec_memerr = 0
-state.boot_time_mono = _time.monotonic() - 100000  # long uptime again
-state.last_http_ts = _time.monotonic()             # someone is on the web UI
+state.boot_time_mono = cloud.time.monotonic() - 100000  # long uptime again
+state.last_http_ts = cloud.time.monotonic()             # someone is on the web UI
 POST_BEHAVIOR["mode"] = "memerr"
 for _ in range(config.CLOUD_MEMERR_RESET_AFTER + 3):
     cloud.cloud_send(payload)
 check("T9 reset deferred during web activity", calls["mcu_reset"] == 0)
-state.last_http_ts = _time.monotonic() - config.CLOUD_MEMERR_RESET_WEB_GRACE_S - 10
+state.last_http_ts = cloud.time.monotonic() - config.CLOUD_MEMERR_RESET_WEB_GRACE_S - 10
 reset_hit2 = False
 try:
     cloud.cloud_send(payload)
