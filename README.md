@@ -1,52 +1,43 @@
 # KnowCO2 Firmware — CircuitPython
 
+> **1.0.0 integration / development only.** See [release blockers and test boundaries](docs/releases/1.0.0-readiness.md). No customer release or device update is approved; legacy unsigned publication is disabled on this branch.
+> **Optional experiment — CircuitPython 11.0.0-beta.0, bench devices only.**
+> [Reverse TFT test kit, display comparison and rollback instructions](bench/circuitpython11/README.md).
+> The release installation instructions below describe the production baseline.
+
 KnowCO2-authored firmware is licensed under [MIT](LICENSE). Bundled dependencies remain under their respective upstream licenses; see [LICENSING.md](LICENSING.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+> **Bench installation.** Use a spare device and a physical USB install for
+> this integration. Normal builds trust no OTA key. The historical
+> [security fixture](SECURITY_TESTING.md) is a separate test with a publicly
+> known key and must stay off normal bench devices.
 
 ## Overview
 
 The KnowCO2 firmware runs on [CircuitPython](https://circuitpython.org) on the **Adafruit Feather ESP32-S3 Reverse TFT**. It reads CO₂, temperature, and humidity from an SCD40/SCD41 or SCD30 sensor and displays them locally while optionally publishing to MQTT and cloud services.
 
+SCD43 is under evaluation: command-level compatibility tests and explicit model
+identification are included, but physical compatibility is not yet verified.
+See the [two-unit SCD43 validation procedure](docs/scd43-validation.md).
+The candidate pins upstream Adafruit SCD4X 1.4.13 for complete installs;
+[driver strategy and upgrade compatibility](docs/scd4x-driver-strategy.md)
+explain why no separate SCD43 driver is needed.
+
 ---
 
 ## Installing on Your Device
 
-Choose one of the options below depending on your situation.
+This branch is for USB bench testing. Back up settings, identity and
+calibration before flashing. A manufacturing flash can erase the entire
+device. Use the USB flasher with this branch’s bench image. Downloading
+an existing published release installs a different build.
 
-### Option 1 — Full ZIP (fresh install or upgrade)
-
-Download `knowco2-full-vX.Y.Z.zip` from the [latest release](../../releases/latest).
-
-1. Hold physical button **B** while powering on or resetting the device. The
-   `KNOWCO2` service volume appears.
-   *(A factory-blank CircuitPython board initially uses `CIRCUITPY`; installing
-   KnowCO2 changes the label to `KNOWCO2`.)*
-2. Unzip and copy everything inside onto the root of the visible service
-   volume, replacing existing files.
-3. Eject safely and reboot — the device boots into KnowCO2.
-
-### Option 2 — OTA ZIP (upgrade via the web portal)
-
-Download `knowco2-ota-vX.Y.Z.zip` from the [latest release](../../releases/latest).
-
-1. Open `http://knowco2-XXXX.local/update` in a browser on the same network.
-2. Upload the OTA ZIP and wait for the device to apply and reboot.
-
-### Option 3 — Source code
-
-The full source is available as `Source code (zip)` on every release, or by cloning this repo. It is plain CircuitPython — no build step required.
-
-### Installing CircuitPython (first time only)
-
-The device needs the production-qualified CircuitPython runtime installed before
-the firmware can run (currently **10.2.1**):
-
-1. Use the board `.uf2` under `circuitpython-release/10.2.1/`, or download that
-   exact version for the [Adafruit Feather ESP32-S3 Reverse TFT](https://circuitpython.org/board/adafruit_feather_esp32s3_reverse_tft/).
-2. Double-tap the reset button — the Feather bootloader volume named
-   `FTHRS3BOOT` appears.
-3. Drag the `.uf2` onto that volume. The board reboots and the factory-default
-   CircuitPython volume named `CIRCUITPY` appears.
-4. Then follow **Option 1** above to install the firmware.
+The repository’s [dependency lock](dependencies/firmware-build-lock.json)
+describes an engineering profile for CircuitPython 10.2.1. Record the actual
+runtime, libraries and firmware commit used for each flash. Keep any working
+10.3.2 device as a reference and avoid downgrading it to match the old lock.
+For service access, hold physical button **B** at power-up or reset to show
+the `KNOWCO2` volume. Eject it before rebooting.
 
 ## Fast onboarding
 
@@ -75,10 +66,37 @@ writes:
 | `POST /api/v1/onboarding` | Atomic browser/app Wi-Fi plus optional cloud setup |
 | `POST /api/v1/cloud/enabled` | Explicitly enable or disable uploads |
 | `POST /api/v1/cloud/credentials/forget` | Forget local credentials only; does not release cloud ownership |
+| `POST /api/v1/factory-reset` | Erase all stored settings and secrets, then reboot into setup mode; needs the on-screen unlock code |
 
 Provisioning writes are allowed on the physical setup AP. On a shared STA
 network they require both the configured admin password and the temporary
 physical-unlock window.
+
+State-changing requests (`POST`/`PATCH`) take settings from the body.
+The signed uploader uses a routing flag and separate credential headers.
+Credentials in a query string are rejected. Incomplete request headers
+and headers over 4 KiB on writes return `431`.
+
+## Security model
+
+- **Physical presence.** Holding **A** + **B** for 3 seconds opens a 5-minute
+  window and shows a one-time 6-digit code on the screen. Firmware installs
+  and factory reset must quote that code, so only someone who can see the
+  device can use the window. Five wrong codes close it.
+- **Settings password.** New passwords use salted hashes. On first boot,
+  legacy plaintext values migrate when hashing and storage are available.
+  Shared-network settings writes need both a configured password and the
+  unlock window. Repeated wrong passwords trigger a lockout of 1–15 minutes.
+  An A + B hold clears the lock.
+- **Factory reset.** Hold A + B, open `/update`, enter the code and choose
+  *Erase & reset*. This is the recovery path for a forgotten settings password
+  and the way to wipe a unit before it changes hands.
+- **What physical access can still reach.** `settings.json` on the device holds
+  Wi-Fi and service credentials in cleartext, and the maintenance boot (B held
+  at power-up) exposes it over USB. On networks you do not control, give the
+  device a guest or IoT network rather than the main Wi-Fi password.
+- **`settings.json` is device state, not source.** It is git-ignored and
+  excluded from release packages; never copy one between devices.
 
 ---
 
@@ -169,6 +187,7 @@ labels **A**, **B**, and **C**:
 | B | Cycle display mode (Text → Big CO₂ → Graph) |
 | C (short press) | Toggle the measurement and network-information screens |
 | C (hold about 2 seconds) | Switch between setup access-point and Wi-Fi client modes |
+| A + B (hold about 3 seconds) | Unlock firmware update / factory reset for 5 minutes and show the one-time code |
 | B held during power-up/reset | Show the `KNOWCO2` service volume for maintenance |
 
 For firmware contributors only, the internal board-pin mapping is A =
@@ -179,12 +198,18 @@ in customer-facing text.
 
 ## OTA Updates
 
-Navigate to `http://knowco2-XXXX.local/update` (replace `XXXX` with your device's last four ID characters). You can upload:
+Normal bench builds have no OTA verification key. Install this build over
+USB. Only explicitly provisioned, isolated test builds can accept a matching
+signed ZIP. Unsigned ZIP files, standalone Python files and URL installs are
+disabled. The ZIP upload cap is 400,000 bytes and the device also checks
+available staging space.
 
-- A single `code.py` — replaces the main script only.
-- A full OTA ZIP — installs `code.py`, `boot.py`, the `knowco2/` package, `lib/`, and `assets/` in one shot.
-
-The previous `code.py` is kept as `/code.py.bak` automatically.
+On a provisioned device hold **A + B** for 3 seconds, open
+`http://knowco2-XXXX.local/update` and enter the six-digit code shown on the
+device. Wi-Fi client mode always requires a configured settings password.
+On the setup AP, enter it when configured. Use an isolated network because
+the local portal uses HTTP. Each upload that reaches storage consumes the
+code, even if the package fails verification.
 
 ---
 
